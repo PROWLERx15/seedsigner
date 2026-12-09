@@ -2,14 +2,15 @@ import logging
 
 from gettext import gettext as _
 
-from seedsigner.models.psbt_parser import (PSBTExtraneousInputScriptError,
-    PSBTInputAmountVerificationError, PSBTInputOwnershipClaimError,
-    PSBTInputOwnershipContradictionError, PSBTInputScriptMismatchError,
-    PSBTMalformedOpReturnError, PSBTMissingInputScriptError, PSBTMissingInputUtxoError,
-    PSBTMixedDerivationPathTypesError, PSBTNegativeFeeError, PSBTOutputOwnershipClaimError,
-    PSBTOutputOwnershipContradictionError, PSBTParser, PSBTSeedCannotSignError,
-    PSBTSurplusDerivationPathsError, PSBTUnsupportedDerivationPathError,
-    PSBTUnsupportedScriptPathError)
+from seedsigner.models.psbt_parser import (PSBTChangeDerivationPathError,
+    PSBTExtraneousInputScriptError, PSBTInputAmountVerificationError,
+    PSBTInputOwnershipClaimError, PSBTInputOwnershipContradictionError,
+    PSBTInputScriptMismatchError, PSBTMalformedOpReturnError, PSBTMissingInputScriptError,
+    PSBTMissingInputUtxoError, PSBTMixedDerivationPathTypesError, PSBTNegativeFeeError,
+    PSBTOutputOwnershipClaimError, PSBTOutputOwnershipContradictionError, PSBTParser,
+    PSBTSeedCannotSignError, PSBTSurplusDerivationPathsError,
+    PSBTUnsortedMultisigKeysError, PSBTUnsupportedDerivationPathError,
+    PSBTUnsupportedScriptPathError, PSBTUnverifiableMixedInputBasePathsError)
 from seedsigner.models.settings import SettingsConstants
 from seedsigner.gui.components import FontAwesomeIconConstants, GUIConstants, SeedSignerIconConstants
 from seedsigner.gui.screens.screen import (RET_CODE__BACK_BUTTON, ButtonListScreen, ButtonOption, LargeIconStatusScreen, WarningScreen, DireWarningScreen, QRDisplayScreen)
@@ -115,6 +116,12 @@ class PSBTOverviewView(View):
 
             # Note that in almost every exception case, we set clear_history to disable
             # returning via BACK button in the Destination.
+            #
+            # TODO: Most of these except clauses route to a View of their own whose only
+            # job is to show a WarningScreen or DireWarningScreen and discard the psbt.
+            # Replace them with a dict that maps each error type to its warning level and
+            # user-facing message, shown by one generic View (as PSBTWarningView does for
+            # the non-fatal warnings).
             except PSBTInputOwnershipClaimError:
                 self.set_redirect(Destination(PSBTInputOwnershipClaimFailedView, clear_history=True))
                 return
@@ -167,6 +174,22 @@ class PSBTOverviewView(View):
                 self.set_redirect(Destination(PSBTNegativeFeeView, clear_history=True))
                 return
 
+            except PSBTChangeDerivationPathError as e:
+                self.set_redirect(Destination(
+                    PSBTUnexpectedChangeDerivationPathView,
+                    view_args=dict(derivation_path=e.derivation_path),
+                    clear_history=True,
+                ))
+                return
+
+            except PSBTUnverifiableMixedInputBasePathsError:
+                self.set_redirect(Destination(PSBTUnverifiableMixedInputBasePathsView, clear_history=True))
+                return
+
+            except PSBTUnsortedMultisigKeysError:
+                self.set_redirect(Destination(PSBTUnsortedMultisigKeysView, clear_history=True))
+                return
+
             except PSBTSeedCannotSignError:
                 # Not a suspicious psbt, just the wrong seed for it. Send the user back to
                 # pick another rather than clearing the flow.
@@ -203,6 +226,7 @@ class PSBTOverviewView(View):
                     'amount': 397621401, 
                     'verified_derivation_path':
                         [2147483696, 2147483649, 2147483648, 2147483650, 1, 0],
+                    'address_index_beyond_window': False,
                 }, {},
             ]
         """
@@ -224,7 +248,7 @@ class PSBTOverviewView(View):
             num_self_transfer_outputs=num_self_transfer_outputs,
             num_change_outputs=num_change_outputs,
             destination_addresses=psbt_parser.destination_addresses,
-            has_op_return=psbt_parser.op_return_data is not None,
+            op_return_amounts=psbt_parser.op_return_amounts,
             is_high_fee_tx=psbt_parser.is_high_fee,
         )
 
@@ -232,94 +256,85 @@ class PSBTOverviewView(View):
             self.controller.psbt_seed = None
             return Destination(BackStackView)
 
-        # expecting p2sh (legacy multisig) and p2pkh to have no policy set
-        # skip change warning and psbt math view
-        if psbt_parser.policy == None:
-            return Destination(PSBTUnsupportedScriptTypeWarningView)
-
-        elif psbt_parser.is_high_fee:
-            return Destination(PSBTHighFeeWarningView, view_args={"warning_threshold_percent": psbt_parser.HIGH_FEES_WARNING_THRESHOLD})
-        
-        elif psbt_parser.change_amount == 0:
-            return Destination(PSBTNoChangeWarningView)
+        if len(psbt_parser.warnings) > 0:
+            return Destination(PSBTWarningView)
 
         else:
             return Destination(PSBTMathView)
 
 
 
-class PSBTUnsupportedScriptTypeWarningView(View):
-    def run(self):
-        selected_menu_num = self.run_screen(
-            WarningScreen,
-            status_headline=_("Unsupported Script Type!"),
-            text=_("Transaction has unsupported input script type, please verify your change addresses."),
-            button_data=[ButtonOption("Continue")],
-        )
-        
-        if selected_menu_num == RET_CODE__BACK_BUTTON:
-            return Destination(BackStackView)
-        
-        # Only one exit point
-        # skip PSBTMathView
-        return Destination(
-            PSBTAddressDetailsView, view_args={"address_num": 0},
-            skip_current_view=True,  # Prevent going BACK to WarningViews
-        )
+class PSBTWarningView(View):
+    """
+    Shows the psbt's warning at warning_index and then moves on to the next one. Once
+    every warning has been shown, redirects to PSBTMathView instead.
+    """
+    CONTINUE = ButtonOption("Continue")
 
-
-
-class PSBTNoChangeWarningView(View):
-    def run(self):
-        selected_menu_num = self.run_screen(
-            WarningScreen,
-            # TRANSLATOR_NOTE: User will receive no change back; the inputs to this transaction are fully spent
-            status_headline=_("Full Spend!"),
-            text=_("This transaction spends its entire input value. No change is coming back to your wallet."),
-            button_data=[ButtonOption("Continue")],
-        )
-
-        if selected_menu_num == RET_CODE__BACK_BUTTON:
-            return Destination(BackStackView)
-
-        # Only one exit point
-        return Destination(
-            PSBTMathView,
-            skip_current_view=True,  # Prevent going BACK to WarningViews
-        )
-
-
-
-class PSBTHighFeeWarningView(View):
-    def __init__(self, warning_threshold_percent: int):
+    def __init__(self, warning_index: int = 0):
         super().__init__()
-        
-        self.warning_threshold_percent = warning_threshold_percent
-    
+        self.warning_index = warning_index
+
+        if warning_index >= len(self.controller.psbt_parser.warnings):
+            self.set_redirect(Destination(PSBTMathView))
+            return
+
+
     def run(self):
-        selected_menu_num = self.run_screen(
-            DireWarningScreen,
-            status_headline=_("High Fee!"),
-            # TRANSLATOR_NOTE: Variable is the percentage of the total output value (excluding change) that the fee exceeds. (e.g. "This transaction has a fee higher than 25% of the total output value (excluding change).")
-            text=_("This transaction has a fee higher than {}% of the total output value (excluding change).").format(self.warning_threshold_percent),
-            button_data=[ButtonOption("Continue")],
-        )
+        psbt_parser: PSBTParser = self.controller.psbt_parser
+        warning = psbt_parser.warnings[self.warning_index]
+        if warning == PSBTParser.WARNING__OP_RETURN_BURN:
+            Screen_cls = DireWarningScreen
+            # TRANSLATOR_NOTE: Total sats destroyed by this transaction's OP_RETURN outputs (e.g. "10,000 sats")
+            status_headline = _("{} sats").format(f"{psbt_parser.burn_amount:,}")
+            # TRANSLATOR_NOTE: "Burns" means the sats are destroyed: sent to OP_RETURN outputs, which can never be spent. "OP_RETURN" is a technical term, should probably NOT be translated in most languages
+            text = _("This transaction burns these sats in OP_RETURN outputs. They can never be spent.")
 
-        if selected_menu_num == RET_CODE__BACK_BUTTON:
-            return Destination(BackStackView)
+        elif warning == PSBTParser.WARNING__HIGH_FEE:
+            Screen_cls = DireWarningScreen
+            status_headline = _("High Fee!")
+            # TRANSLATOR_NOTE: Variable is the percentage of the total output value (excluding change) that the fee exceeds. (e.g. "This transaction has a fee higher than 25% of the total output value (excluding change).") If your language uses the percent sign ("%"), your translation must also use two percent signs ("%%") due to python formatting oddities. "{}%%" will be rendered as "25%".
+            text = _("This transaction has a fee higher than {}%% of the total output value (excluding change).").format(PSBTParser.HIGH_FEES_WARNING_THRESHOLD).replace("%%", "%")
 
-        # PSBT may have high fee + no change
-        if self.controller.psbt_parser.change_amount == 0:
-            return Destination(
-                PSBTNoChangeWarningView,
-                skip_current_view=True,  # Prevent going BACK to WarningViews
-            )
+        elif warning == PSBTParser.WARNING__NO_CHANGE:
+            Screen_cls = WarningScreen
+            # TRANSLATOR_NOTE: User will receive no change back; the inputs to this transaction are fully spent
+            status_headline = _("Full Spend!")
+            text = _("This transaction spends its entire input value. No change is coming back to your wallet.")
+
+        elif warning == PSBTParser.WARNING__CHANGE_ADDRESS_INDEX_BEYOND_WINDOW:
+            # Change or a self-transfer comes back to a derivation path this wallet does
+            # use, but at an address index further along than the coins being spent
+            # suggest it has reached.
+            #
+            # We warn and let the user continue rather than discarding the psbt. We are
+            # offline and cannot see how far the coordinator has handed out addresses, so
+            # the address index is the one change rule we can only guess at. An ordinary
+            # transaction from an active wallet can trip it.
+            Screen_cls = WarningScreen
+            # TRANSLATOR_NOTE: Warns that funds are coming back to the user's own wallet (as change or a self-transfer) at an address far beyond the ones this transaction spends from, which their wallet may not look far enough ahead to find.
+            status_headline = _("Distant Address")
+            text = _("Funds return to an address far beyond the ones being spent. Your wallet may not find them.")
 
         else:
-            return Destination(
-                PSBTMathView,
-                skip_current_view=True,  # Prevent going BACK to WarningViews
-            )
+            raise Exception(f"Unhandled psbt warning: {warning}")
+
+        selected_menu_num = self.run_screen(
+            Screen_cls,
+            status_headline=status_headline,
+            text=text,
+            button_data=[self.CONTINUE],
+        )
+
+        if selected_menu_num == RET_CODE__BACK_BUTTON:
+            return Destination(BackStackView)
+
+        # Only one exit point
+        return Destination(
+            PSBTWarningView,
+            view_args=dict(warning_index=self.warning_index + 1),
+            skip_current_view=True,  # Prevent going BACK to WarningViews
+        )
 
 
 
@@ -328,6 +343,7 @@ class PSBTMathView(View):
         Follows the Overview pictogram. Shows:
         + total input value
         - recipients' value
+        - burned by OP_RETURN outputs, if any
         - fees
         -------------------
         + change value
@@ -347,6 +363,7 @@ class PSBTMathView(View):
             num_recipients=psbt_parser.num_destinations,
             fee_amount=psbt_parser.fee_amount,
             change_amount=psbt_parser.change_amount,
+            burn_amount=psbt_parser.burn_amount,
             is_high_fee_tx=psbt_parser.is_high_fee,
         )
 
@@ -355,9 +372,17 @@ class PSBTMathView(View):
 
         if len(psbt_parser.destination_addresses) > 0:
             return Destination(PSBTAddressDetailsView, view_args={"address_num": 0})
-        else:
+
+        elif psbt_parser.num_change_outputs > 0:
             # This is a self-transfer
             return Destination(PSBTChangeDetailsView, view_args={"change_address_num": 0})
+
+        elif psbt_parser.num_op_returns > 0:
+            # No recipient and no change, so every output is an OP_RETURN
+            return Destination(PSBTOpReturnView)
+
+        else:
+            return Destination(PSBTFinalizeView)
 
 
 
@@ -409,7 +434,7 @@ class PSBTAddressDetailsView(View):
             # Move on to display change
             return Destination(PSBTChangeDetailsView, view_args={"change_address_num": 0})
 
-        elif psbt_parser.op_return_data:
+        elif psbt_parser.num_op_returns > 0:
             return Destination(PSBTOpReturnView)
 
         else:
@@ -418,15 +443,40 @@ class PSBTAddressDetailsView(View):
 
 
 
-class PSBTChangeDetailsView(View):
-    NEXT = ButtonOption("Next")
-    SKIP_VERIFICATION = ButtonOption("Skip verification")
-    VERIFY_MULTISIG = ButtonOption("Verify multisig change")
-
-    def __init__(self, change_address_num):
+class BasePSBTChangeView(View):
+    """
+    Base class for the Views that step through the psbt's change outputs, one
+    change_address_num at a time.
+    """
+    def __init__(self, change_address_num: int):
         super().__init__()
         self.change_address_num = change_address_num
 
+
+    def get_next_destination(self, skip_current_view: bool = False) -> Destination:
+        """
+        Where the flow goes once the user moves on from this change output.
+        skip_current_view leaves this View out of the history, so that BACK from the next
+        screen does not return to it.
+        """
+        psbt_parser: PSBTParser = self.controller.psbt_parser
+        if self.change_address_num < psbt_parser.num_change_outputs - 1:
+            return Destination(PSBTChangeDetailsView, view_args={"change_address_num": self.change_address_num + 1}, skip_current_view=skip_current_view)
+
+        elif psbt_parser.num_op_returns > 0:
+            return Destination(PSBTOpReturnView, skip_current_view=skip_current_view)
+
+        else:
+            # There's no more change to verify. Move on to sign the PSBT.
+            return Destination(PSBTFinalizeView, skip_current_view=skip_current_view)
+
+
+
+class PSBTChangeDetailsView(BasePSBTChangeView):
+    NEXT = ButtonOption("Next")
+    SKIP_VERIFICATION = ButtonOption("Skip verification")
+    VERIFY_MULTISIG = ButtonOption("Verify multisig change")
+    VERIFY_MULTISIG_ADDR = ButtonOption("Verify multisig addr")
 
     def run(self):
         from embit import bip32
@@ -446,13 +496,12 @@ class PSBTChangeDetailsView(View):
                 'amount': 397621401, 
                 'verified_derivation_path':
                     [2147483696, 2147483649, 2147483648, 2147483650, 1, 0],
+                'address_index_beyond_window': False,
             }
         """
         seed_fingerprint = self.controller.psbt_seed.get_fingerprint(self.settings.get_value(SettingsConstants.SETTING__NETWORK))
         verified_derivation_path = change_data.get("verified_derivation_path")
         is_change_derivation_path = PSBTParser.is_change_branch(verified_derivation_path)
-
-        # TODO: Refuse a path too short to carry a branch and an address index
         derivation_path_addr_index = verified_derivation_path[-1]
 
         if is_change_derivation_path:
@@ -460,39 +509,44 @@ class PSBTChangeDetailsView(View):
             title = _("Your Change")
         else:
             title = _("Self-Transfer")
-            self.VERIFY_MULTISIG.button_label = _("Verify multisig addr")
-        # if psbt_parser.num_change_outputs > 1:
-        #     title += f" (#{self.change_address_num + 1})"
 
-        is_change_addr_verified = False
+        render_change_as = PSBTChangeDetailsScreen.RENDER_CHANGE_AS__UNDECORATED
         if psbt_parser.is_multisig:
-            # Multisig is verified here rather than during the initial parse because the
-            # descriptor it needs to be checked against does not arrive until mid-flow.
-            # TODO: Verify the multisig change as soon as the descriptor is loaded, rather
-            # than waiting to do it here.
-
-            # if the known-good multisig descriptor is already onboard:
-            if self.controller.multisig_wallet_descriptor:
-                is_change_addr_verified = psbt_parser.verify_multisig_output(self.controller.multisig_wallet_descriptor, change_num=self.change_address_num)
+            # Multisig change is verified against the user's descriptor, which arrives
+            # mid-flow. Every change output is checked as soon as the descriptor
+            # arrives. So once a verified descriptor is recorded, this output has already
+            # passed.
+            if psbt_parser.verified_multisig_descriptor is not None:
+                render_change_as = PSBTChangeDetailsScreen.RENDER_CHANGE_AS__VERIFIED
                 button_data = [self.NEXT]
 
             else:
-                # Nothing to check against yet. Have the Screen offer to load in the
-                # multisig descriptor.
-                button_data = [self.VERIFY_MULTISIG, self.SKIP_VERIFICATION]
+                # Have the Screen offer to load in the multisig descriptor. When the
+                # cosigners resolve, the parser has already verified this change output,
+                # so the descriptor check is unnecessary. We still ask for it as a best
+                # practice: it encourages the user to keep their descriptor accessible
+                # and confirms that they haven't lost it.
+                if is_change_derivation_path:
+                    verify_multisig = self.VERIFY_MULTISIG
+                else:
+                    verify_multisig = self.VERIFY_MULTISIG_ADDR
+                button_data = [verify_multisig, self.SKIP_VERIFICATION]
+
+                if not psbt_parser.are_cosigners_resolved:
+                    # Our key is one of this output's keys, but the other keys could
+                    # belong to anyone. So we mark the address as unverified.
+                    render_change_as = PSBTChangeDetailsScreen.RENDER_CHANGE_AS__WARNING
+                    if is_change_derivation_path:
+                        # TRANSLATOR_NOTE: The amount you're receiving back from the transaction, not yet verified as going to your wallet
+                        title = _("Unverified Change")
+                    else:
+                        title = _("Unverified Self-Transfer")
 
         else:
             # The PSBTParser already proves that single sig change outputs are owned by
             # this seed.
-            is_change_addr_verified = True
+            render_change_as = PSBTChangeDetailsScreen.RENDER_CHANGE_AS__VERIFIED
             button_data = [self.NEXT]
-
-        # TODO: Will be unnecessary once the above update is made to verify multisig
-        # change as soon as the descriptor is loaded.
-        if not is_change_addr_verified and self.controller.multisig_wallet_descriptor is not None:
-            # Verification failed, so this psbt is done.
-            # Set clear_history to disable returning via BACK button.
-            return Destination(PSBTAddressVerificationFailedView, view_args=dict(is_change=is_change_derivation_path), clear_history=True)
 
         selected_menu_num = self.run_screen(
             PSBTChangeDetailsScreen,
@@ -505,28 +559,68 @@ class PSBTChangeDetailsView(View):
             derivation_path=bip32.path_to_str(verified_derivation_path),
             is_change_derivation_path=is_change_derivation_path,
             derivation_path_addr_index=derivation_path_addr_index,
-            is_change_addr_verified=is_change_addr_verified,
+            render_change_as=render_change_as,
+            is_address_index_beyond_window=change_data["address_index_beyond_window"],
         )
 
         if selected_menu_num == RET_CODE__BACK_BUTTON:
             return Destination(BackStackView)
 
+        elif button_data[selected_menu_num] == self.SKIP_VERIFICATION and not psbt_parser.are_cosigners_resolved:
+            return Destination(PSBTUnverifiedChangeWarningView, view_args={"change_address_num": self.change_address_num})
+
         elif button_data[selected_menu_num] == self.NEXT or button_data[selected_menu_num] == self.SKIP_VERIFICATION:
-            if self.change_address_num < psbt_parser.num_change_outputs - 1:
-                return Destination(PSBTChangeDetailsView, view_args={"change_address_num": self.change_address_num + 1})
+            return self.get_next_destination()
 
-            elif psbt_parser.op_return_data:
-                return Destination(PSBTOpReturnView)
-
-            else:
-                # There's no more change to verify. Move on to sign the PSBT.
-                return Destination(PSBTFinalizeView)
-            
-        elif button_data[selected_menu_num] == self.VERIFY_MULTISIG:
+        elif button_data[selected_menu_num] == self.VERIFY_MULTISIG or button_data[selected_menu_num] == self.VERIFY_MULTISIG_ADDR:
             from seedsigner.controller import Controller
             from seedsigner.views.seed_views import LoadMultisigWalletDescriptorView
             self.controller.resume_main_flow = Controller.FLOW__PSBT
             return Destination(LoadMultisigWalletDescriptorView)
+
+
+
+class PSBTUnverifiedChangeWarningView(BasePSBTChangeView):
+    """
+    Reached when the user skips verifying a multisig change output in a psbt whose
+    inputs' cosigners are unresolved, for example because the psbt omits the optional
+    global xpubs.
+
+    We proved that our key is one of the output's keys. But the other keys could belong
+    to anyone. Only the user's descriptor can confirm them.
+
+    The user's options:
+      * If they don't have their descriptor, they can still continue after acknowledging
+        the risk.
+      * Or they can navigate BACK to the change screen, where they're given another
+        opportunity to load their descriptor.
+    """
+    PROCEED_ANYWAY = ButtonOption("Proceed anyway")
+
+    def run(self):
+        psbt_parser: PSBTParser = self.controller.psbt_parser
+        change_data = psbt_parser.get_change_data(change_num=self.change_address_num)
+        if PSBTParser.is_change_branch(change_data["verified_derivation_path"]):
+            status_headline = _("Unverified Change")
+        else:
+            status_headline = _("Unverified Self-Transfer")
+
+        button_data = [self.PROCEED_ANYWAY]
+        selected_menu_num = self.run_screen(
+            DireWarningScreen,
+            title=_("Caution"),
+            status_headline=status_headline,
+            text=_("This address can't be verified as yours unless you scan your descriptor."),
+            button_data=button_data,
+        )
+
+        if selected_menu_num == RET_CODE__BACK_BUTTON:
+            return Destination(BackStackView)
+
+        elif button_data[selected_menu_num] == self.PROCEED_ANYWAY:
+            # The user has accepted the risk. BACK from the next screen returns to the
+            # change screen, not to this warning.
+            return self.get_next_destination(skip_current_view=True)
 
 
 
@@ -900,7 +994,7 @@ class PSBTExtraneousInputScriptView(View):
 
 class PSBTUnsupportedScriptPathView(View):
     """
-    Reached when this seed can sign an input only through a taproot script path spend
+    Reached when an input only lets this seed sign through a taproot script path spend
     (see PSBTUnsupportedScriptPathError).
 
     Script path spends are not yet supported, so this seed cannot sign the input. We do
@@ -925,14 +1019,143 @@ class PSBTUnsupportedScriptPathView(View):
 
 
 
+class PSBTUnexpectedChangeDerivationPathView(View):
+    """
+    Reached when an output comes back to this seed at a derivation path the wallet this
+    transaction spends from does not use (see PSBTChangeDerivationPathError). Single sig
+    and multisig alike.
+
+    The coins still belong to the user's seed, but their coordinator software will never
+    scan that path to find them. We view this as an attack. We do not allow the user to
+    continue and give this the "Dire Warning" level. The path is displayed and named as a
+    derivation path, which gives the user a term to search for.
+    """
+    DISCARD = ButtonOption("Discard transaction")
+
+    def __init__(self, derivation_path: list[int]):
+        super().__init__()
+        self.derivation_path = derivation_path
+
+
+    def run(self):
+        from embit import bip32
+
+        self.run_screen(
+            DireWarningScreen,
+            title=_("Suspicious Transaction"),
+            status_headline=_("Unsafe Derivation Path"),
+            # TRANSLATOR_NOTE: Variable is a derivation path such as "m/84'/0'/0'/5/0", shown on its own line, where this transaction sends funds back to the user's seed. "Our" refers to SeedSigner.
+            text=_("{}\nfailed our safety checks.").format(bip32.path_to_str(self.derivation_path).replace("h", "'")),
+            button_data=[self.DISCARD],
+            show_back_button=False,
+        )
+
+        # We're done with this PSBT. Route back to MainMenuView, which clears all
+        # ephemeral data (except in-memory seeds).
+        # Set clear_history to disable returning via BACK button.
+        return Destination(MainMenuView, clear_history=True)
+
+
+
+class PSBTUnverifiableMixedInputBasePathsView(View):
+    """
+    Reached by single sig segwit v0 transactions when the inputs this seed owns are at
+    more than one base path and at least one input has no non_witness_utxo (the full
+    transaction that created its utxo). See PSBTUnverifiableMixedInputBasePathsError.
+
+    We do not allow the user to continue, but only give this the "Warning" level.
+    """
+    DISCARD = ButtonOption("Discard transaction")
+
+    def run(self):
+        self.run_screen(
+            WarningScreen,
+            title=_("Transaction Problem"),
+            status_headline=None,
+            # TRANSLATOR_NOTE: This transaction includes inputs from multiple wallets (accounts) controlled by this seed. This can be allowed for some script types, but not this one.
+            text=_("Inputs from multiple wallets: cannot complete verification for this script type."),
+            button_data=[self.DISCARD],
+            show_back_button=False,
+        )
+
+        # We're done with this PSBT. Route back to MainMenuView, which clears all
+        # ephemeral data (except in-memory seeds).
+        # Set clear_history to disable returning via BACK button.
+        return Destination(MainMenuView, clear_history=True)
+
+
+
+class PSBTUnsortedMultisigKeysView(View):
+    """
+    Reached when a multisig output that holds this seed's key, with the inputs' script
+    type and m-of-n, lists its keys out of sorted order (see
+    PSBTUnsortedMultisigKeysError).
+
+    We only support sortedmulti() wallets, but an honest multi() wallet can produce this.
+    We do not allow the user to continue, but only give this the "Warning" level.
+    """
+    DISCARD = ButtonOption("Discard transaction")
+
+    def run(self):
+        self.run_screen(
+            WarningScreen,
+            title=_("Transaction Problem"),
+            status_headline=None,
+            text=_("This transaction has an output whose keys are not properly sorted. BIP-67 compliance is required."),
+            button_data=[self.DISCARD],
+            show_back_button=False,
+        )
+
+        # We're done with this PSBT. Route back to MainMenuView, which clears all
+        # ephemeral data (except in-memory seeds).
+        # Set clear_history to disable returning via BACK button.
+        return Destination(MainMenuView, clear_history=True)
+
+
+
+class PSBTInputDescriptorMismatchView(View):
+    """
+    Reached when the descriptor the user just loaded does not derive the address of an
+    input this seed owns (see PSBTInputDescriptorMismatchError).
+
+    The usual cause is the user loading the wrong descriptor, but a forged descriptor
+    fails the same way. We give this the "Dire Warning" level. The back button returns to
+    the prompt to load a descriptor, so the user can try another one. Every descriptor
+    they load faces the same check.
+    """
+    DISCARD = ButtonOption("Discard transaction")
+
+    def run(self):
+        button_data = [self.DISCARD]
+        selected_menu_num = self.run_screen(
+            DireWarningScreen,
+            title=_("Wrong Descriptor"),
+            status_headline=_("Descriptor Mismatch"),
+            text=_("This descriptor is not for the wallet this transaction spends from."),
+            button_data=button_data,
+        )
+
+        if selected_menu_num == RET_CODE__BACK_BUTTON:
+            return Destination(BackStackView)
+
+        elif button_data[selected_menu_num] == self.DISCARD:
+            # We're done with this PSBT. Route back to MainMenuView, which clears all
+            # ephemeral data (except in-memory seeds).
+            # Set clear_history to disable returning via BACK button.
+            return Destination(MainMenuView, clear_history=True)
+
+
+
 class PSBTAddressVerificationFailedView(View):
     """
-    Reached from PSBTChangeDetailsView when a multisig change or self-transfer output
-    could not be verified against the descriptor the user supplied.
+    Reached when the descriptor the user just loaded does not derive the address of a
+    multisig change or self-transfer output (see PSBTChangeDescriptorMismatchError). The
+    descriptor did match the inputs, so this is not simply a case of loading the wrong
+    descriptor.
 
-    We view this as suspicious but stop short of calling it an attack, since the user may
-    have loaded the wrong wallet's descriptor. We do not allow the user to continue and
-    give this the "Dire Warning" level.
+    We view this as suspicious but stop short of calling it an attack: the user may be
+    sending funds to a different multisig wallet that includes this seed. We do not allow
+    the user to continue and give this the "Dire Warning" level.
     """
     def __init__(self, is_change: bool = True):
         super().__init__()
@@ -941,7 +1164,7 @@ class PSBTAddressVerificationFailedView(View):
 
     def run(self):
         # TRANSLATOR_NOTE: Variable is either "change" or "self-transfer".
-        text = _("Transaction's {} address could not be verified from wallet descriptor.").format(_("change") if self.is_change else _("self-transfer"))
+        text = _("The descriptor matches the transaction's inputs, but not its {} address.").format(_("change") if self.is_change else _("self-transfer"))
 
         self.run_screen(
             DireWarningScreen,
@@ -1013,8 +1236,13 @@ class PSBTMissingInputUtxoView(View):
 
 class PSBTOpReturnView(View):
     """
-        Shows the OP_RETURN data
+        Shows one OP_RETURN output's data. `op_return_num` picks the output.
     """
+    def __init__(self, op_return_num: int = 0):
+        super().__init__()
+        self.op_return_num = op_return_num
+
+
     def run(self):
         from seedsigner.gui.screens.psbt_screens import PSBTOpReturnScreen
         psbt_parser: PSBTParser = self.controller.psbt_parser
@@ -1023,18 +1251,27 @@ class PSBTOpReturnView(View):
             # Should not be able to get here
             raise Exception("Routing error")
 
-        title = _("OP_RETURN")
+        if psbt_parser.num_op_returns > 1:
+            # TRANSLATOR_NOTE: Title for one of several OP_RETURN outputs (e.g. "OP_RETURN (#2)"). "OP_RETURN" is a technical term, should probably NOT be translated in most languages
+            title = _("OP_RETURN (#{})").format(self.op_return_num + 1)
+        else:
+            # TRANSLATOR_NOTE: Technical term, should probably NOT be translated in most languages
+            title = _("OP_RETURN")
         button_data = [ButtonOption("Next")]
 
         selected_menu_num = self.run_screen(
             PSBTOpReturnScreen,
             title=title,
             button_data=button_data,
-            op_return_data=psbt_parser.op_return_data,
+            op_return_data=psbt_parser.op_return_data[self.op_return_num],
+            burn_amount=psbt_parser.op_return_amounts[self.op_return_num],
         )
         
         if selected_menu_num == RET_CODE__BACK_BUTTON:
             return Destination(BackStackView)
+
+        if self.op_return_num < psbt_parser.num_op_returns - 1:
+            return Destination(PSBTOpReturnView, view_args={"op_return_num": self.op_return_num + 1})
 
         return Destination(PSBTFinalizeView)
 

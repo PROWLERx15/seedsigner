@@ -2,6 +2,7 @@ import logging
 from binascii import hexlify
 from embit import psbt, script, ec, bip32
 from embit.descriptor import Descriptor
+from embit.descriptor.errors import ArgumentError
 from embit.networks import NETWORKS
 from embit.psbt import PSBT, DerivationPath, InputScope, OutputScope, PSBTError
 from embit.ec import PublicKey
@@ -206,10 +207,61 @@ class PSBTUnsupportedDerivationPathError(PSBTVerificationError):
 
 class PSBTUnsupportedScriptPathError(PSBTVerificationError):
     """
-    This seed can sign an input only through a taproot script path spend, because the
-    keys of ours that the input claims are keys in its script tree leaves.
+    An input only lets this seed sign through a taproot script path spend. Script path
+    spends are not yet supported.
+    """
+    pass
 
-    Script path spends are not yet supported.
+
+class PSBTChangeDerivationPathError(PSBTVerificationError):
+    """
+    An output pays one of this seed's keys at a derivation path that the user's
+    coordinator software is unlikely to check. The coins still belong to the user's seed,
+    but their coordinator might never find them.
+
+    Derivation paths are assessed as:
+      * [base path] / change / address_index
+        * (note: embit refers to the "change" level as the "branch")
+
+    A change output is refused if its derivation path:
+      * is too short to hold both a "branch" and an "address_index",
+      * pays to a different wallet (base path) than the user's inputs being spent,
+      * specifies a "branch" other than receive or change (0 or 1),
+      * or specifies a hardened "address_index".
+
+    We treat this as an attack.
+    """
+    def __init__(self, derivation_path: List[int]):
+        super().__init__(f"Output pays this seed at {bip32.path_to_str(derivation_path)}, a path coordinator software is unlikely to check")
+        self.derivation_path = derivation_path
+
+
+class PSBTUnsortedMultisigKeysError(PSBTVerificationError):
+    """
+    A multisig output that holds this seed's key, with the inputs' script type and m-of-n,
+    lists its keys out of sorted (BIP-67) order.
+
+    We only support sortedmulti() wallets, which sort the keys in every script they
+    derive. The ordering affects the resulting address derived for this output, and the
+    user's coordinator might not find coins sent to it.
+
+    An honest multi() wallet, which keeps its keys in one fixed order, can also produce
+    this. So we don't try to decide whether this is an attack or a mistake.
+    """
+    pass
+
+
+class PSBTUnverifiableMixedInputBasePathsError(PSBTVerificationError):
+    """
+    The inputs of a single sig segwit v0 psbt that this seed owns are at different
+    base paths and non_witness_utxo data was not provided.
+
+    The change path rules require change to go back to the same wallet (base path) that
+    the inputs spend from. But if non_witness_utxo data is not provided, segwit v0 inputs
+    can't be verified as genuine when they come from different base paths.
+
+    Some advanced coordinators can create a legitimate psbt with mixed base paths and no
+    non_witness_utxo data, but we disallow it regardless.
     """
     pass
 
@@ -235,12 +287,73 @@ class PSBTNegativeFeeError(PSBTVerificationError):
     pass
 
 
+class PSBTUnsupportedMultisigDescriptorError(PSBTVerificationError):
+    """
+    The user's multisig descriptor is in an unsupported form. We only verify a psbt
+    against a sortedmulti() descriptor whose keys all end in "/{0,1}/*".
+
+    An honest wallet can produce an unsupported descriptor (e.g. a multi() wallet). So we
+    don't try to decide whether this is an attack or a mistake.
+    """
+    pass
+
+
+class PSBTInputDescriptorMismatchError(PSBTVerificationError):
+    """
+    One of this seed's inputs doesn't belong to the wallet that the user's descriptor
+    defines.
+
+    The user may have loaded the wrong descriptor. So we don't try to decide whether this
+    is an attack or a mistake.
+    """
+    pass
+
+
+class PSBTChangeDescriptorMismatchError(PSBTVerificationError):
+    """
+    A multisig change output doesn't come back to the wallet that the user's descriptor
+    defines.
+
+    The user may have another multisig wallet that also holds this seed's key. An honest
+    transfer into that wallet looks the same. So we don't try to decide whether this is an
+    attack or a mistake.
+    """
+    def __init__(self, change_num: int):
+        super().__init__()
+        self.change_num = change_num
+
+
+class PSBTUnresolvedCosigners(Exception):
+    """
+    We could not resolve a multisig script's cosigners.
+
+    Resolving them means tracing every key in the script back to one of the psbt's global
+    xpubs.
+
+    The global xpubs and the derivation paths are optional psbt fields. A psbt that leaves
+    them out can't resolve its cosigners either. So unresolved cosigners are never grounds
+    to reject the psbt.
+    """
+    pass
+
+
+class PSBTMixedPathScript(Exception):
+    """
+    A multisig script's keys are at different branches or address indices (a mixed-path
+    script).
+
+    Standard wallets don't generate a mixed-path script: they derive every key in an
+    address at the same branch and address index. So we withhold the script's cosigners.
+    """
+    pass
+
+
 class PSBTParser():
     """
     Reads a psbt on behalf of one seed and works out everything the signing flow shows the
     user before they approve: the wallet policy (script type, plus m-of-n and the
     cosigners for multisig), the amount coming in, what is being spent, what comes back as
-    change, the fee, where the spend is going, and any OP_RETURN payload.
+    change, the fee, where the spend is going, and any OP_RETURN payloads.
 
     Constructing it with a seed parses immediately; see parse() for what that establishes
     in what order and which psbts it turns away.
@@ -253,9 +366,11 @@ class PSBTParser():
 
     A psbt is written by an untrusted coordinator. The metadata it carries about keys
     (fingerprints, derivation paths, xpubs) is a claim, not a fact. The onus is on us to
-    verify by re-deriving from the signing seed. For multisig, verification depends on the
-    user providing a "known good" descriptor (i.e. can be trusted) from which we can
-    verify the outputs by deriving from the cosigners' xpubs.
+    verify by re-deriving from the signing seed.
+
+    For multisig, re-deriving from the signing seed only proves our own key. The other
+    keys are verified through the cosigners' xpubs, taken from the psbt or from the user's
+    descriptor (see parse()).
 
     This class makes the difference visible in its own names:
 
@@ -266,8 +381,7 @@ class PSBTParser():
                     derivation.
 
     Invariant: no verified_ value is ever assigned from a claimed_ value without an
-    intervening re-derivation from self.root or from a user-supplied "known good"
-    descriptor.
+    intervening re-derivation from self.root or from the user's known-good descriptor.
     """
 
     # Upper bound on how many levels of derivation a single parse will cache. 1000 is
@@ -287,6 +401,16 @@ class PSBTParser():
     # change). TODO: Possibly make this configurable via settings.
     HIGH_FEES_WARNING_THRESHOLD = 25
 
+    # The maximum difference allowed between a change output's address index and the
+    # smallest address index of the relevant inputs being spent.
+    CHANGE_ADDRESS_INDEX_WINDOW = 10_000
+
+    # The non-fatal findings that can be recorded in self.warnings
+    WARNING__OP_RETURN_BURN = "op_return_burn"
+    WARNING__HIGH_FEE = "high_fee"
+    WARNING__NO_CHANGE = "no_change"
+    WARNING__CHANGE_ADDRESS_INDEX_BEYOND_WINDOW = "change_address_index_beyond_window"
+
 
     def __init__(self, p: PSBT, seed: Seed, network: str = SettingsConstants.MAINNET):
         self.psbt: PSBT = p
@@ -302,12 +426,23 @@ class PSBTParser():
         self.num_inputs = 0
         self.destination_addresses = []
         self.destination_amounts = []
-        self.op_return_data: bytes = None
+
+        # One entry per OP_RETURN output, in output order. Consensus allows more than one,
+        # and Bitcoin Core v30 dropped the one-per-transaction relay rule.
+        self.op_return_data: List[bytes] = []
+
+        # The value on each OP_RETURN output, in the same order, and their total. Sats
+        # sent to an OP_RETURN are burned so they get their own total.
+        self.op_return_amounts: List[int] = []
+        self.burn_amount: int = 0
 
         # Whether the fee is high relative to what is being sent; see has_high_fee().
         # Computed once at the end of parse() so the views can read it without each
         # re-walking the outputs.
         self.is_high_fee: bool = False
+
+        # The psbt's non-fatal findings, as WARNING__* constants, most serious first
+        self.warnings: List[str] = []
 
         # Contains one entry per input in psbt.inputs and per output in psbt.outputs. Each
         # entry lists every derivation path the seed genuinely owns there, in the order
@@ -317,10 +452,21 @@ class PSBTParser():
         self.verified_input_derivation_paths: List[List[DerivationPath]] = []
         self.verified_output_derivation_paths: List[List[DerivationPath]] = []
 
-        # The findings held until the outputs have been read, in the order they were
-        # found, and the index of each output that carries one.
-        self.held_findings: List[PSBTVerificationError] = []
+        # The findings held until later in the parse, in the order they were found, and
+        # the index of each output that carries one.
+        self.held_input_findings: List[PSBTVerificationError] = []
+        self.held_output_findings: List[PSBTVerificationError] = []
         self.held_output_indices: List[int] = []
+
+        # The verified derivation paths of multisig outputs that pay a multisig our seed
+        # is part of, but that we count as spends. Either their cosigners differ from the
+        # inputs' cosigners (or the output's policy has none), or their script's keys are
+        # unsorted.
+        self.verified_spend_output_derivation_paths: List[DerivationPath] = []
+
+        # The user's multisig descriptor, once it has been verified against the psbt's
+        # inputs and change.
+        self.verified_multisig_descriptor: Descriptor | None = None
 
         self.root = None
 
@@ -347,8 +493,22 @@ class PSBTParser():
 
 
     @property
+    def are_cosigners_resolved(self):
+        """
+            Multisig psbts whose input keys all trace back to the global xpubs will have
+            "cosigners" defined in policy
+        """
+        return "cosigners" in self.policy
+
+
+    @property
     def num_destinations(self):
         return len(self.destination_addresses)
+
+
+    @property
+    def num_op_returns(self):
+        return len(self.op_return_data)
 
 
     def _set_root(self):
@@ -379,12 +539,9 @@ class PSBTParser():
              A policy is one of:
                - single-sig: the script type alone. Says nothing about keys.
                - multisig, cosigners resolved: script type, m-of-n, and the cosigner
-                 xpubs that every key in the script was traced back to.
+                 xpubs that the script's keys trace back to. The keys all share one
+                 branch and address index.
                - multisig, cosigners unresolved: script type and m-of-n only.
-                 _get_policy doesn't propagate cosigner errors, so two such policies match
-                 without anything having tied them to the same keys. TODO: don't let a
-                 policy with no cosigner information pass as a match between inputs.
-                 Outputs deliberately compare shape alone; see _is_change_candidate.
 
           5. _reject_if_seed_cannot_sign: rejects the psbt if none of the inputs can be
              signed by the seed. A mismatch rather than an attack, caught here so the flow
@@ -401,12 +558,22 @@ class PSBTParser():
              our seed provably owns. Also rejects a psbt whose outputs spend more than its
              inputs bring in.
 
+          7. _evaluate_change_derivation_paths: verifies that every output coming back to
+             this seed uses what we consider a valid change derivation path. Also
+             identifies any change address indices that are far past the indices of the
+             spending wallet's inputs; they're flagged for the user to review.
+
+          8. _evaluate_input_base_paths: verifies that a single sig segwit v0 psbt spends
+             from a single wallet, unless each of those inputs supplies a
+             non_witness_utxo. No-op for other script types.
+
         Held findings:
         The parse reports the most serious problem it finds. A finding we treat as an
         attack stops the parse at the step that finds it, since nothing found later can
         outrank it. Parsing may uncover other milder findings along the way. Those are
-        held aside while the remaining checks run. A held finding is raised only if those
-        remaining checks find nothing more serious.
+        held aside so that later checks can still find something more serious. Held
+        findings can only wait up to the point where they must be raised to prevent
+        subsequent checks from relying on the problematic data.
 
         Optimization via child_key_derivation_cache:
         Parsing traverses a derivation path down to an individual address one level at a
@@ -460,13 +627,38 @@ class PSBTParser():
         if rt == False:
             return False
 
-        if self.held_findings:
+        if self.held_input_findings:
             # The checks to this point did not raise any attack-level exceptions, but a
-            # milder finding was held. The psbt is still rejected.
-            raise self.held_findings[0]
+            # milder input finding was held and is grounds for rejecting the psbt.
+            raise self.held_input_findings[0]
+
+        self._evaluate_change_derivation_paths()
+
+        self._evaluate_input_base_paths()
+
+        if self.held_output_findings:
+            # A milder output finding that was held from earlier in the parse can now be
+            # raised, rejecting the psbt.
+            raise self.held_output_findings[0]
 
         # Every total is known now, so settle this once rather than per view.
         self.is_high_fee = self.has_high_fee()
+
+        # Record the non-fatal findings, most serious first
+        self.warnings = []
+        if self.burn_amount > 0:
+            self.warnings.append(PSBTParser.WARNING__OP_RETURN_BURN)
+
+        if self.is_high_fee:
+            self.warnings.append(PSBTParser.WARNING__HIGH_FEE)
+
+        if self.change_amount == 0:
+            self.warnings.append(PSBTParser.WARNING__NO_CHANGE)
+
+        for change_output in self.change_data:
+            if change_output["address_index_beyond_window"]:
+                self.warnings.append(PSBTParser.WARNING__CHANGE_ADDRESS_INDEX_BEYOND_WINDOW)
+                break
 
         return True
 
@@ -570,8 +762,8 @@ class PSBTParser():
     def _parse_inputs(self, child_key_derivation_cache: dict):
         """
         Verifies each input's claims on this seed and determines the wallet policy.
-        Perceived attacks are raised immediately. Milder errors are held, and processing
-        of the inputs continues uninterrupted. Every input must resolve to the same policy,
+        Perceived attacks are raised immediately. Milder errors are held; processing of
+        the inputs continues uninterrupted. Every input must resolve to the same policy,
         otherwise a RuntimeError is raised.
 
         First we re-derive each key the input claims for our seed, which confirms that the
@@ -582,13 +774,18 @@ class PSBTParser():
         We need to be certain which inputs are ours because they determine what a valid
         change output should look like.
 
+        Note: when the cosigners can't be determined, the wallet policy only consists of
+        the script type and m-of-n. So inputs from two multisig wallets with the same
+        script type and m-of-n would be considered the same wallet. Only a user-provided
+        descriptor can disambiguate the inputs.
+
         Holds:
           * PSBTInputOwnershipClaimError: An input carries a false claim on this seed.
           * PSBTMixedDerivationPathTypesError: An input has entries in both derivation
             path maps.
           * PSBTUnsupportedDerivationPathError: An input claims one of our keys at a
             derivation path too short for any wallet to use.
-          * PSBTUnsupportedScriptPathError: This seed can sign an input only through a
+          * PSBTUnsupportedScriptPathError: An input only lets this seed sign through a
             taproot script path spend.
         """
         self.num_inputs = len(self.psbt.inputs)
@@ -600,7 +797,7 @@ class PSBTParser():
             except (PSBTInputOwnershipClaimError, PSBTMixedDerivationPathTypesError, PSBTUnsupportedDerivationPathError) as e:
                 # Held rather than raised, and this input is left with no verified
                 # derivation paths.
-                self.held_findings.append(e)
+                self.held_input_findings.append(e)
                 verified_derivation_paths = []
 
             script_pubkey = inp.script_pubkey
@@ -669,7 +866,7 @@ class PSBTParser():
                 # None of our claims on this input passed. At least one of them is a key
                 # in a script tree leaf, so this seed could only sign the input through a
                 # script path spend. Held rather than raised.
-                self.held_findings.append(PSBTUnsupportedScriptPathError("Input can only be signed through a taproot script path spend"))
+                self.held_input_findings.append(PSBTUnsupportedScriptPathError("Input can only be signed through a taproot script path spend"))
 
             self.verified_input_derivation_paths.append(script_committed_derivation_paths)
 
@@ -803,7 +1000,7 @@ class PSBTParser():
         """
         Holds a finding along with the index of the output that carries it.
         """
-        self.held_findings.append(finding)
+        self.held_output_findings.append(finding)
         self.held_output_indices.append(output_index)
 
 
@@ -823,6 +1020,8 @@ class PSBTParser():
         Holds:
           * PSBTSurplusDerivationPathsError: An output claims more derivation path entries
             than it can use.
+          * PSBTUnsortedMultisigKeysError: A multisig output that holds this seed's key,
+            with the inputs' script type and m-of-n, lists its keys out of sorted order.
         """
 
         """********************* How output ownership is determined *********************
@@ -871,10 +1070,13 @@ class PSBTParser():
         self.spend_amount = 0
         self.change_amount = 0
         self.change_data = []
+        self.verified_spend_output_derivation_paths = []
         self.fee_amount = 0
         self.destination_addresses = []
         self.destination_amounts = []
-        self.op_return_data = None
+        self.op_return_data = []
+        self.op_return_amounts = []
+        self.burn_amount = 0
 
         # Asking the PSBT for its transaction rebuilds that entire transaction from
         # scratch on every single request. The outputs are consulted a dozen times
@@ -1055,21 +1257,47 @@ class PSBTParser():
                                 # of. But note that we do not know yet if this is truly
                                 # change coming back to our wallet or if it is paying out
                                 # to a different multisig that happens to include our
-                                # seed. Final change verification can only happen if and
-                                # when the user loads their "known-good" multisig
-                                # descriptor.
+                                # seed. When the inputs' cosigners resolve, the checks
+                                # below and the change path rules later in the parse
+                                # settle whether this output is our change. Otherwise,
+                                # final change verification can only happen if and when
+                                # the user loads their "known-good" multisig descriptor.
                                 is_presumed_change = True
 
                                 # One thing we can rule out now: if the psbt supplied
-                                # global xpubs (see _get_cosigners), we can compare this
-                                # output's cosigners to the inputs' cosigners. Real change
-                                # should have the same cosigners; if this output's
-                                # cosigners differ or fail to resolve at all, we classify
+                                # global xpubs (see _get_valid_cosigners), we can compare
+                                # this output's cosigners to the inputs' cosigners. Real
+                                # change should have the same cosigners; if this output's
+                                # cosigners differ or its policy has none, we classify
                                 # this output as NOT change.
                                 input_cosigners = self.policy.get("cosigners")
                                 output_cosigners = out_policy.get("cosigners")
                                 if input_cosigners is not None and input_cosigners != output_cosigners:
                                     is_presumed_change = False
+
+                                if not PSBTParser._multisig_script_has_sorted_keys(multisig_script):
+                                    # We refuse a script with unsorted keys, whether or
+                                    # not its cosigners match the inputs'. We only support
+                                    # sortedmulti() wallets, which sort the keys (per
+                                    # BIP-67) in every script they derive. The finding is
+                                    # held. In the meantime, the output is counted as a
+                                    # spend.
+                                    is_presumed_change = False
+                                    self._hold_output_finding(i, PSBTUnsortedMultisigKeysError("Multisig output lists its keys out of sorted order"))
+
+                                if not is_presumed_change:
+                                    # The output still pays our key, so we record where
+                                    # that key is for the change path rules to check later
+                                    # in the parse.
+                                    self.verified_spend_output_derivation_paths.append(verified_derivation_paths[0])
+
+                                elif input_cosigners is not None:
+                                    # The descriptor check is now unnecessary for this
+                                    # output; scanning the user's descriptor will not
+                                    # provide any further guarantees. Whether the UX still
+                                    # encourages loading the descriptor is out of scope
+                                    # for the parser.
+                                    pass
 
                 elif verified_derivation_paths != [] and self.policy["type"] != "p2tr":
                     # The psbt claims one of this seed's keys on this output, yet the
@@ -1095,7 +1323,9 @@ class PSBTParser():
 
             script_data = vout[i].script_pubkey.data
             if script_data[:1] == bytes([OPCODES.OP_RETURN]):
-                self.op_return_data = PSBTParser._parse_op_return_payload(script_data)
+                self.op_return_data.append(PSBTParser._parse_op_return_payload(script_data))
+                self.op_return_amounts.append(vout[i].value)
+                self.burn_amount += vout[i].value
 
             elif is_presumed_change:
                 # Remember that "change" in this function is ANY output coming back to our
@@ -1108,6 +1338,7 @@ class PSBTParser():
                     "address": addr,
                     "amount": vout[i].value,
                     "verified_derivation_path": self.verified_output_derivation_paths[i][0].derivation,
+                    "address_index_beyond_window": False,  # initial default; evaluated later
                 })
                 self.change_amount += vout[i].value
 
@@ -1264,13 +1495,11 @@ class PSBTParser():
 
                 # check pubkeys are derived from cosigners
                 try:
-                    cosigners = PSBTParser._get_cosigners(pubkeys, scope.bip32_derivations, xpubs, child_key_derivation_cache)
+                    cosigners = PSBTParser._get_valid_cosigners(pubkeys, scope.bip32_derivations, xpubs, child_key_derivation_cache)
                     policy.update({"m": m, "n": n, "cosigners": cosigners})
-                except:
-                    # TODO: stop swallowing everything here. This also catches bugs in the
-                    # cosigner check itself, and cannot tell those apart from the psbt
-                    # simply not supplying xpubs to check against, which is valid and must
-                    # not be rejected outright.
+                except (PSBTUnresolvedCosigners, PSBTMixedPathScript):
+                    # We either could not resolve the cosigners or withheld them, so the
+                    # policy carries only the m-of-n that the script itself provides.
                     policy.update({"m": m, "n": n})
 
         return policy
@@ -1384,6 +1613,17 @@ class PSBTParser():
 
 
     @staticmethod
+    def _multisig_script_has_sorted_keys(multisig_script: script.Script) -> bool:
+        """
+        Returns True if multisig_script's keys are in BIP-67 order: sorted by their
+        compressed serialization, the order a sortedmulti() descriptor derives.
+        """
+        m, n, pubkeys = PSBTParser._parse_multisig(multisig_script)
+        secs = [pubkey.sec() for pubkey in pubkeys]
+        return secs == sorted(secs)
+
+
+    @staticmethod
     def _derive_with_cache_via_indices(parent_key: bip32.HDKey, derivation_path: List[int], child_key_derivation_cache: dict | None = None) -> bip32.HDKey:
         """
         Derives the key that sits at the given derivation path below parent_key, reusing
@@ -1448,15 +1688,18 @@ class PSBTParser():
 
 
     @staticmethod
-    def _get_cosigners(pubkeys, derivations, xpubs, child_key_derivation_cache: dict | None):
+    def _get_valid_cosigners(pubkeys, derivations, xpubs, child_key_derivation_cache: dict | None):
         """
-        Traces every key in a multisig script back to the global xpub it was derived
-        from, then returns the xpubs it found as a sorted list of base58 strings.
+        Validates the cosigners for a multisig input or output, then returns their xpubs
+        as a sorted list of base58 strings. The cosigners are considered valid when every
+        key that defines the input or output traces back to one of the psbt's global xpubs
+        and all of those keys are at the same branch and address index (e.g. .../1/5 for
+        each key).
 
         Args:
-          * pubkeys: The keys that actually appear in the script (the witness script for
-            segwit; the redeem script for legacy p2sh). Extracted by _get_policy(). One
-            per cosigner.
+          * pubkeys: The keys that actually appear in an input's or output's script (the
+            witness script for segwit; the redeem script for legacy p2sh). Extracted by
+            _get_policy(). One per cosigner.
 
           * derivations: (embit's bip32_derivations) Each pubkey's associated fingerprint
             and full derivation path (e.g. m/48'/0'/0'/2'/1/5). A dict keyed on each
@@ -1477,25 +1720,49 @@ class PSBTParser():
         The list is sorted so that two scripts holding the same wallet's keys in a
         different order resolve to the same cosigners.
 
-        Note that the bip32_derivations and the global xpubs are both optional psbt
-        fields. If either is omitted or incomplete, this function raises rather than
-        return a partial list.
-        """
-        # TODO: Improve error handling by providing custom exceptions.
+        Raises one of the following two exceptions when it can't return valid cosigners.
+        Neither is an error (so their names omit the "Error" suffix); the exceptions are
+        just to ensure that the caller explicitly handles these cases.
+          * PSBTUnresolvedCosigners: raised when a key can't be traced back to one of the
+            global xpubs. The bip32_derivations and the global xpubs are both optional
+            psbt fields, so either may be omitted or incomplete.
 
+          * PSBTMixedPathScript: raised when the keys are at different branches or address
+            indices (a mixed-path script), even if each key traces back to one of the
+            xpubs. BIP-383 requires the shared address index. The shared branch follows
+            BIP-45. A standard wallet doesn't generate a mixed-path script. If we returned
+            such a script's cosigners, an output paying to one would match the inputs'
+            cosigners and pass as change, even though a standard wallet wouldn't find
+            those funds. So we withhold a mixed-path script's cosigners.
+        """
         # Early-out if the optional data is omitted. Not actually an error: raising is
         # how this function reports that a complete cosigner list can't be built.
         if not xpubs:
-            raise ValueError("No global xpubs supplied")
+            raise PSBTUnresolvedCosigners("No global xpubs supplied")
         if not derivations:
-            raise ValueError("No derivation paths supplied")
+            raise PSBTUnresolvedCosigners("No derivation paths supplied")
 
         cosigners = []
+        shared_branch_and_address_index = None
         for i, pubkey in enumerate(pubkeys):
             # For each pubkey, get the claimed fingerprint and full derivation path
             if pubkey not in derivations:
-                raise ValueError("Missing derivation")
+                raise PSBTUnresolvedCosigners("Missing derivation path")
             der = derivations[pubkey]
+
+            # The last two indices are the branch and address index; must be the same for
+            # every key.
+            branch_and_address_index = der.derivation[-2:]
+            if shared_branch_and_address_index is None:
+                shared_branch_and_address_index = branch_and_address_index
+            elif branch_and_address_index != shared_branch_and_address_index:
+                raise PSBTMixedPathScript("Keys at different branches or address indices")
+
+            # An xpub can only derive non-hardened children
+            for index in branch_and_address_index:
+                if index >= bip32.HARDENED_INDEX:
+                    # It's inherently impossible to resolve this cosigner from an xpub
+                    raise PSBTUnresolvedCosigners("Key at a hardened branch or address index")
 
             # Scan the xpubs for one whose derivation path matches the claim.
             for xpub in xpubs:
@@ -1516,7 +1783,7 @@ class PSBTParser():
         # Every key in the script has to trace back to an xpub for the result to mean
         # anything.
         if len(cosigners) != len(pubkeys):
-            raise RuntimeError("Can't get all cosigners")
+            raise PSBTUnresolvedCosigners("Could not resolve every cosigner")
         return sorted(cosigners)
 
 
@@ -1731,13 +1998,281 @@ class PSBTParser():
             if len(verified_derivation_paths) > 0:
                 return
 
-        if self.held_findings:
+        if self.held_input_findings or self.held_output_findings:
             # The held finding is the one to report rather than "wrong seed". parse()
             # raises it once the outputs have been read.
             return
 
         # There's nothing for this seed to sign
         raise PSBTSeedCannotSignError()
+
+
+    @staticmethod
+    def _get_base_path(derivation_path: List[int]) -> List[int]:
+        """
+        Returns derivation_path's base path (its wallet): every level before the "branch"
+        and "address_index".
+
+        Several security checks on change outputs and inputs depend on the base path.
+        Extracting it is trivial, but each check needs a guarantee that it is extracted
+        correctly. So every check shares this one definition.
+        """
+        return derivation_path[:-2]
+
+
+    def _get_verified_input_derivation_paths_matching_base_path(self, base_path: List[int]) -> List[DerivationPath]:
+        """
+        Returns every verified input derivation path whose base path matches base_path.
+        """
+        matching_derivation_paths = []
+        for verified_derivation_paths in self.verified_input_derivation_paths:
+            for verified_derivation_path in verified_derivation_paths:
+                if PSBTParser._get_base_path(verified_derivation_path.derivation) == base_path:
+                    matching_derivation_paths.append(verified_derivation_path)
+        return matching_derivation_paths
+
+
+    def _is_wallet_change_derivation_path(self, change_derivation_path: List[int]) -> bool:
+        """
+        Determines whether a change derivation path is standard enough for the user's
+        coordinator software to find the change output.
+
+        A typical single-sig derivation path consists of:
+            m / purpose' / coin_type' / account' / change / address_index
+
+        The levels before "change" are what we call the "base path". Regardless of the
+        structure of the full derivation path, we simplify our evaluation to:
+            [base path] / change / address_index
+
+        Note: embit refers to the "change" level as the "branch".
+
+        The derivation path must:
+          * be long enough to hold both a "branch" and an "address_index".
+          * match a base path that this transaction spends from.
+            * Note: a transaction can spend inputs from more than one base path. The
+              change output may match any of them.
+          * only use the non-hardened receive (0) or change (1) "branch".
+          * use a non-hardened "address_index".
+
+        Rationales:
+        * A coordinator should send change back to the same wallet that the coins are
+          being spent from. For our purposes, we define a wallet as its base path.
+          Therefore a change output going to a different base path is viewed as being sent
+          to a different wallet.
+
+        * We expect coordinator software to follow the derivation path standards that
+          define the valid "branch" and "address_index" values.
+        """
+        if len(change_derivation_path) < 2:
+            # Too short to hold both a branch and an address index
+            return False
+
+        base_path = PSBTParser._get_base_path(change_derivation_path)
+        branch = change_derivation_path[-2]
+        address_index = change_derivation_path[-1]
+
+        # The change has to come back to a base path the coins are leaving from
+        if not self._get_verified_input_derivation_paths_matching_base_path(base_path):
+            return False
+
+        # Coordinators scan only the non-hardened receive (0) and change (1) branches
+        if branch not in (0, 1):
+            return False
+
+        # A hardened address index cannot appear on the receive or change branch
+        if address_index >= bip32.HARDENED_INDEX:
+            return False
+
+        return True
+
+
+    def _is_change_address_index_within_window(self, change_derivation_path: List[int]) -> bool:
+        """
+        Determines whether a change output's address index is within
+        CHANGE_ADDRESS_INDEX_WINDOW of the smallest non-hardened address index among the
+        inputs that match the output's base path.
+
+        A malicious coordinator might attempt to add an input that would skew our
+        accounting of the address indices being spent. This would alter our range for the
+        change indices we would flag. But by constraining our rule to calculate the index
+        window from the smallest input index, we protect against deceptive large indices
+        skewing our safety check.
+
+        Expects a path that already passed the change path rules.
+        """
+        base_path = PSBTParser._get_base_path(change_derivation_path)
+        address_index = change_derivation_path[-1]
+
+        smallest_input_address_index = None
+        for derivation_path in self._get_verified_input_derivation_paths_matching_base_path(base_path):
+            input_address_index = derivation_path.derivation[-1]
+            if input_address_index < bip32.HARDENED_INDEX and (smallest_input_address_index is None or input_address_index < smallest_input_address_index):
+                smallest_input_address_index = input_address_index
+
+        if smallest_input_address_index is None:
+            # Edge case: every matching input is at a hardened address index. So
+            # measure from 0, which gives the narrowest window.
+            smallest_input_address_index = 0
+
+        return address_index <= smallest_input_address_index + PSBTParser.CHANGE_ADDRESS_INDEX_WINDOW
+
+
+    def _evaluate_change_derivation_paths(self):
+        """
+        Runs two checks on each change output's derivation path:
+        * Valid change derivation path: a path the user's coordinator software is
+          unlikely to check is refused and the parse stops.
+        * Address index window: an address index beyond the window is flagged on the
+          change output (address_index_beyond_window = True) and the parse continues. The
+          window is a guess, so the user decides: a coordinator spending an old, low-index
+          coin may legitimately have handed out change addresses far beyond that coin's
+          address index.
+
+        When the psbt spends inputs from multiple wallets (different base paths) owned by
+        this seed, each valid change output will pay back to a specific source wallet. The
+        output's address index window is only evaluated against its source wallet's input
+        indices.
+
+        The rules only measure change against our own inputs. In a collaborative spend
+        (payjoin, coinjoin), the other parties' inputs are ignored by these checks. Those
+        external wallets (base paths) are irrelevant here. Similarly, their inputs'
+        address indices do not factor into the index window check.
+
+        Raises:
+          * PSBTChangeDerivationPathError: An output pays this seed at a derivation path
+            the user's coordinator software is unlikely to check.
+
+        Edge case note:
+        Coordinators typically only annotate outputs that are coming back to the wallet
+        being spent from (e.g. change outputs). So even when a user transfers funds into a
+        different wallet that they also own, that output has no annotations (i.e. it
+        doesn't claim that it's owned by our seed); it's presented to us as an external
+        spend. The notable exception is Bitcoin Core, which can annotate an output
+        regardless of which wallet is being spent from. So a transfer to a different
+        wallet that our seed also controls (e.g. different "account" index) would still
+        claim our seed but the output's base path won't match any of our inputs' base
+        path(s). So this otherwise valid output is rejected.
+
+        TODO: Possibly add a separate output category for outputs paying one of our keys
+        in another wallet or another quorum, shown to the user with a warning to confirm
+        the transfer is intended. An honest transfer into another of the user's own
+        wallets would then get that warning rather than this refusal.
+
+        TODO: Possibly add a verified_ attribute that this step fills in, such as
+        verified_change_data, so the attribute's name records that each change output's
+        derivation path passed these checks.
+        """
+        # Check all single sig / multisig change outputs
+        for change_data in self.change_data:
+            change_derivation_path = change_data["verified_derivation_path"]
+
+            if not self._is_wallet_change_derivation_path(change_derivation_path):
+                raise PSBTChangeDerivationPathError(derivation_path=change_derivation_path)
+
+            if not self._is_change_address_index_within_window(change_derivation_path):
+                change_data["address_index_beyond_window"] = True
+
+        # Check the multisig outputs that pay our key but were counted as SPENDS (see
+        # _parse_outputs). They must pass the same rules. (the address index window check
+        # only applies to change, already checked above)
+        for verified_derivation_path in self.verified_spend_output_derivation_paths:
+            if not self._is_wallet_change_derivation_path(verified_derivation_path.derivation):
+                raise PSBTChangeDerivationPathError(derivation_path=verified_derivation_path.derivation)
+
+
+    def _evaluate_input_base_paths(self):
+        """
+        A check for single sig segwit v0 inputs that this seed owns. The inputs must
+        either:
+          * Only spend from a single wallet (every input this seed owns must be at the
+            same base path).
+          * Or each input must supply a non_witness_utxo.
+
+        Segwit v0 (any segwit type before taproot) has a combination of weaker guarantees
+        about its inputs that differentiate it from legacy inputs and taproot inputs:
+          * Versus legacy inputs:
+              * Legacy inputs must provide the full previous transaction (the
+                non_witness_utxo) that created the utxo being spent.
+              * A segwit v0 input may provide just a witness_utxo, which only describes a
+                utxo without the transaction context; without the non_witness_utxo, we
+                cannot verify that the coordinator has honestly described the input we're
+                being asked to spend.
+          * Versus taproot inputs:
+              * Each taproot signature commits to ALL inputs' details (scriptPubKeys and
+                amounts); any faked detail in one input would invalidate the other inputs'
+                signatures.
+              * But segwit v0 signatures commit to just their own input's details.
+
+        A consequence of segwit v0's weaker guarantees is that the coordinator can add one
+        of its own utxos but provide a faked witness_utxo that makes it look like the
+        input is owned by one of our keys. Our validation rules for change outputs rely on
+        the base paths of our inputs. So if we were to accept that faked input's base
+        path as being valid for our change, we could end up sending our change to a
+        derivation path that our wallet would never check.
+
+        But for a valid transaction, we do have at least one crucial guarantee we can
+        depend on that emerges from the following facts:
+          * The coordinator needs valid signatures on all of our genuine inputs in order
+            to spend them.
+          * Our signature on an input is valid only if that input is described correctly
+            (its real scriptPubKey and amount).
+
+        So in this scenario, while a malicious coordinator can try to add its own faked
+        inputs, it still has to describe our genuine inputs truthfully. Which means
+        that at least one of the supplied base paths is correct.
+
+        But if we're presented with segwit v0 inputs that have different base paths, how
+        are we to know which one is correct? Where should we allow our change to go? We
+        have no way to determine that, so the check here simply requires that all of our
+        inputs in a segwit v0 transaction have the same base path (outsiders' inputs in a
+        collaborative spend are irrelevant here).
+
+        However, an input that supplies a non_witness_utxo has already been verified
+        against the txid it spends. Faking it would mean making up its previous
+        transaction, which would leave the transaction we sign unable to confirm. So when
+        all of our inputs supply a non_witness_utxo, we allow our inputs to be at
+        different base paths.
+
+        Multisig is exempt because its change has its own checks, based on the full set of
+        cosigners.
+
+        Edge case note: some software allows users to build a psbt with inputs from
+        different wallets for the same seed by merging psbts by hand (Bitcoin Core's
+        joinpsbts, Electrum's "Join inputs/outputs"). Such psbts could present segwit v0
+        inputs with multiple base paths and no non_witness_utxo. They will be rejected
+        even though they were legitimately constructed.
+
+        Note: a Bitcoin Core wallet built from more than one of this seed's base paths
+        (e.g. different "account" derivation paths) can also spend from all of them in one
+        psbt. Core includes the non_witness_utxo on each segwit v0 input from its own
+        wallet, so its psbts pass this check.
+        """
+        # We're only concerned with single sig segwit v0 inputs; early exit for all
+        # others.
+        if self.policy["type"] not in ("p2wpkh", "p2sh-p2wpkh"):
+            return
+
+        input_base_paths = set()
+        has_witness_only_input = False
+        for i, verified_derivation_paths in enumerate(self.verified_input_derivation_paths):
+            if not verified_derivation_paths:
+                # Another party's input, in a collaborative spend for example
+                continue
+
+            # We know it's single sig; directly access its one derivation path
+            input_base_path = PSBTParser._get_base_path(verified_derivation_paths[0].derivation)
+
+            # The set needs a hashable type; convert the list to string
+            input_base_paths.add(bip32.path_to_str(input_base_path))
+
+            if self.psbt.inputs[i].non_witness_utxo is None:
+                # Only a witness_utxo, so this input's details could be faked
+                has_witness_only_input = True
+
+        if len(input_base_paths) > 1 and has_witness_only_input:
+            # Our inputs are at more than one base path and at least one input could be
+            # faked. By rule we reject the psbt.
+            raise PSBTUnverifiableMixedInputBasePathsError(f"Inputs are at {len(input_base_paths)} base paths and at least one has no non_witness_utxo")
 
 
     @staticmethod
@@ -1750,12 +2285,94 @@ class PSBTParser():
 
 
     def verify_multisig_output(self, descriptor: Descriptor, change_num: int) -> bool:
+        """
+        Returns True if the descriptor derives the address of the change output at
+        change_num.
+        """
         change_data = self.get_change_data(change_num)
         i = change_data["output_index"]
         output = self.psbt.outputs[i]
-        is_owner = descriptor.owns(output)
-        # print(f"{self.psbt.tx.vout[i].script_pubkey.address()} | {output.value} | {is_owner}")
+        is_owner = PSBTParser._descriptor_owns(descriptor, output)
         return is_owner
+
+
+    def verify_multisig_descriptor(self, descriptor: Descriptor):
+        """
+        Checks the user's multisig descriptor against this psbt and records it in
+        verified_multisig_descriptor if it passes.
+
+        Verifying the user's multisig descriptor unifies the inputs' facts with the change
+        outputs' claims by proving that both belong to the same wallet.
+          * The user loads the descriptor, which lists the cosigners' xpubs and derivation
+            paths that define the wallet.
+          * We check that the descriptor is in a supported form: sortedmulti(), with every
+            key ending in "/{0,1}/*".
+          * We confirm that the descriptor derives the addresses of the psbt's inputs.
+          * Then we verify that it also derives the addresses of the change outputs.
+
+        We cannot just accept the descriptor at face value; a compromised coordinator
+        could supply a forged descriptor. A forged descriptor can list the seed's real key
+        but replace the cosigners with the attacker's keys. A malicious coordinator can
+        create the psbt with change outputs built from that forged descriptor. So a
+        "does the descriptor derive the change?" check alone is not sufficient.
+
+        The inputs are different. A forged descriptor would not be able to derive the
+        addresses for the wallet's genuine inputs. So by requiring the descriptor to match
+        the inputs, we know that it describes the correct wallet. We can then safely use
+        the descriptor to verify the change outputs (and apply other correctness checks).
+
+        Note: in a collaborative transaction, another party's inputs belong to their own
+        wallet, so we only check the inputs this seed owns.
+        """
+        from seedsigner.helpers import embit_utils
+        if not embit_utils.is_supported_multisig_descriptor(descriptor):
+            raise PSBTUnsupportedMultisigDescriptorError("Unsupported multisig descriptor form")
+
+        if not self.is_multisig:
+            # We shouldn't be able to get here with a single sig psbt; just a precaution
+            return
+
+        # First the input side: loop over the inputs using their verified derivation
+        # paths. Every input has an entry, in input order.
+        num_inputs_checked = 0
+        for i, verified_derivation_paths in enumerate(self.verified_input_derivation_paths):
+            if verified_derivation_paths == []:
+                # The seed does not own this input
+                continue
+
+            if not PSBTParser._descriptor_owns(descriptor, self.psbt.inputs[i]):
+                raise PSBTInputDescriptorMismatchError(f"Descriptor does not derive the address of input {i}")
+
+            num_inputs_checked += 1
+
+        if num_inputs_checked == 0:
+            # We shouldn't be able to get here: the parse would have already rejected a
+            # psbt that the seed can't sign. But the assurances provided by the change
+            # verification step below depend on the descriptor matching against an input.
+            # So this sanity check is important.
+            raise RuntimeError("Should not have been able to reach here: the seed doesn't own any of the inputs in the PSBT")
+
+        # Now verify that the same descriptor derives the change outputs
+        for change_num in range(self.num_change_outputs):
+            if not self.verify_multisig_output(descriptor, change_num):
+                raise PSBTChangeDescriptorMismatchError(change_num=change_num)
+
+        self.verified_multisig_descriptor = descriptor
+
+
+    @staticmethod
+    def _descriptor_owns(descriptor: Descriptor, scope: InputScope | OutputScope) -> bool:
+        """
+        Returns True if the descriptor derives the address of the input or output.
+
+        embit's Descriptor.owns() raises ArgumentError when a derivation path entry
+        matches one of the descriptor's keys but ends in a hardened address index. A
+        ranged key only derives non-hardened children, so we count that as not owned.
+        """
+        try:
+            return descriptor.owns(scope)
+        except ArgumentError:
+            return False
 
 
     def _fill_missing_fingerprints(self, child_key_derivation_cache: dict):
